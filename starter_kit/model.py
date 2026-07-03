@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import os
 from abc import ABC, abstractmethod
-
+import tenacity
 logger: logging.Logger = logging.getLogger(__name__)
 
 
@@ -729,7 +729,8 @@ class VLLMModel(VideoQAModel):
             if self._log:
                 self._log.close()
                 self._log = None
-
+    
+    @tenacity.retry(stop=tenacity.stop_after_attempt(3), wait=tenacity.wait_exponential(multiplier=1, min=4, max=15))
     def generate(
         self,
         frames: list[object],
@@ -742,32 +743,31 @@ class VLLMModel(VideoQAModel):
         import urllib.request
 
         image_content: list[dict[str, object]] = []
-        openai_messages: list[dict[str, object]] = messages
-        # for frame in frames:
-        #     buf = io.BytesIO()
-        #     frame.save(buf, format="JPEG")
-        #     b64 = base64.b64encode(buf.getvalue()).decode()
-        #     image_content.append(
-        #         {
-        #             "type": "image_url",
-        #             "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-        #         }
-        #     )
+        for frame in frames:
+            buf = io.BytesIO()
+            frame.save(buf, format="JPEG")
+            b64 = base64.b64encode(buf.getvalue()).decode()
+            image_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                }
+            )
 
-        # openai_messages: list[dict[str, object]] = []
-        # images_inserted = False
-        # for msg in messages:
-        #     if msg["role"] == "user" and not images_inserted and frames:
-        #         openai_messages.append(
-        #             {
-        #                 "role": "user",
-        #                 "content": image_content
-        #                 + [{"type": "text", "text": msg["content"]}],
-        #             }
-        #         )
-        #         images_inserted = True
-        #     else:
-        #         openai_messages.append(msg)
+        openai_messages: list[dict[str, object]] = []
+        images_inserted = False
+        for msg in messages:
+            if msg["role"] == "user" and not images_inserted and frames:
+                openai_messages.append(
+                    {
+                        "role": "user",
+                        "content": image_content
+                        + [{"type": "text", "text": msg["content"]}],
+                    }
+                )
+                images_inserted = True
+            else:
+                openai_messages.append(msg)
 
         payload = json.dumps(
             {
@@ -782,6 +782,144 @@ class VLLMModel(VideoQAModel):
             f"http://localhost:{self._port}/v1/chat/completions",
             data=payload,
             headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
+            result = json.loads(resp.read())
+        if "error" in result:
+            raise RuntimeError(f"vLLM returned error: {result['error']}")
+        try:
+            content = result["choices"][0]["message"]["content"]
+        except (KeyError, IndexError) as e:
+            raise RuntimeError(
+                f"Unexpected vLLM response structure: {e}. "
+                f"Response keys: {list(result.keys())}"
+            ) from e
+        if content is None:
+            raise RuntimeError(
+                "vLLM returned null content (possible content-filter or empty "
+                f"generation). Model: {self.model_id}, port: {self._port}"
+            )
+        return content
+
+    def generate_batch(
+        self,
+        batch_frames: list[list[object]],
+        batch_messages: list[list[dict[str, str]]],
+        max_new_tokens: int = 4096,
+    ) -> list[str]:
+        from concurrent.futures import as_completed, ThreadPoolExecutor
+
+        if len(batch_frames) != len(batch_messages):
+            raise ValueError(
+                f"batch_frames ({len(batch_frames)}) and batch_messages "
+                f"({len(batch_messages)}) must have the same length"
+            )
+        results: list[str | None] = [None] * len(batch_frames)
+        errors: list[tuple[int, Exception]] = []
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            futures = {
+                pool.submit(self.generate, frames, msgs, max_new_tokens): i
+                for i, (frames, msgs) in enumerate(zip(batch_frames, batch_messages))
+            }
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    results[idx] = future.result()
+                except Exception as exc:
+                    logger.error("vLLM request %d failed: %s", idx, exc)
+                    errors.append((idx, exc))
+        if errors:
+            error_msgs = "; ".join(f"[{i}] {e}" for i, e in errors[:5])
+            raise RuntimeError(
+                f"{len(errors)} / {len(batch_frames)} vLLM requests failed. "
+                f"First failures: {error_msgs}"
+            )
+        return [r if r is not None else "" for r in results]
+
+
+class APIModel(VideoQAModel):
+    """vLLM backend that auto-manages an OpenAI-compatible vLLM server.
+
+    Launches a vLLM server in a separate conda env on __enter__, sends
+    concurrent HTTP requests for inference, and kills the server on __exit__.
+    """
+
+    def __init__(
+        self,
+        model_id: str,
+        tp_size: int = 1,
+        concurrency: int = 16,
+        max_frames: int = 32,
+        model_type: str = "qwen",
+        request_timeout: int = 3600,
+        base_url: str = "http://localhost:8000",
+        api_key: str = "api_key",
+    ) -> None:
+        self.model_id = model_id
+        self.tp_size = tp_size
+        self.concurrency = concurrency
+        self.max_frames = max_frames
+        self.model_type = model_type
+        self.request_timeout = request_timeout
+        self.base_url = base_url
+        self.api_key = api_key
+        self._proc: object | None = None
+        self._port: int | None = None
+        self._log: object | None = None
+
+
+    def generate(
+        self,
+        frames: list[object],
+        messages: list[dict[str, str]],
+        max_new_tokens: int = 4096,
+    ) -> str:
+        import base64
+        import io
+        import json
+        import urllib.request
+
+        image_content: list[dict[str, object]] = []
+        for frame in frames:
+            buf = io.BytesIO()
+            frame.save(buf, format="JPEG")
+            b64 = base64.b64encode(buf.getvalue()).decode()
+            image_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                }
+            )
+
+        openai_messages: list[dict[str, object]] = []
+        images_inserted = False
+        for msg in messages:
+            if msg["role"] == "user" and not images_inserted and frames:
+                openai_messages.append(
+                    {
+                        "role": "user",
+                        "content": image_content
+                        + [{"type": "text", "text": msg["content"]}],
+                    }
+                )
+                images_inserted = True
+            else:
+                openai_messages.append(msg)
+
+        payload = json.dumps(
+            {
+                "model": self.model_id,
+                "messages": openai_messages,
+                "max_tokens": max_new_tokens,
+                "temperature": 0.0,
+            }
+        ).encode()
+
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
@@ -953,6 +1091,8 @@ def create_model(
     tp_size: int | None = None,
     concurrency: int = 16,
     max_frames: int = 32,
+    base_url: str | None = None,
+    api_key: str | None = None,
 ) -> VideoQAModel:
     """Factory to create a model by type name.
 
@@ -986,6 +1126,17 @@ def create_model(
             model_type=model_type,
         )
 
+    if backend == "api":
+        return APIModel(
+            model_id=model_id,
+            tp_size=tp_size,
+            concurrency=concurrency,
+            max_frames=max_frames,
+            model_type=model_type,
+            base_url=base_url,
+            api_key=api_key,
+        )
+        
     if model_type not in MODEL_REGISTRY:
         raise ValueError(
             f"HuggingFace backend requires model type in MODEL_REGISTRY. "

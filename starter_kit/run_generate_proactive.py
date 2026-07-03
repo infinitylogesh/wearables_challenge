@@ -35,6 +35,7 @@ SYSTEM_PROMPT: str = (
     "Speak when the user asks you something, when an earlier action needs "
     "correction, or when you have useful, timely guidance for the next step. "
     "Stay silent when nothing useful needs to be said."
+    "You should stay silent during the instruction you specified previously, is being performend by the user. Interupt only after the instruction is completed."
 )
 
 
